@@ -5,6 +5,7 @@ from http.server import ThreadingHTTPServer
 from service import (JsonHandler, ServiceError, database, identifier, key_from_hex,
                      query_identifier, write_transaction)
 from station.apply import apply_permit
+from station.evidence import IssuanceEvidenceStore
 from station.intake import IntakeStore
 from station.outcomes import OutcomeStore
 from station.receipts import encode_outcome
@@ -30,12 +31,14 @@ def initialize_station(path, seat: str, key: bytes):
             raise ValueError('the database belongs to a different station configuration')
         IntakeStore(connection, seat, key).initialize()
         OutcomeStore(connection).initialize()
+        IssuanceEvidenceStore(connection, seat, key).initialize()
 
 
 class StationHandler(JsonHandler):
     def dispatch(self, method, path, query, body):
         seat, key = self.server.seat, self.server.key
         with database(self.server.database_path) as connection:
+            evidence = IssuanceEvidenceStore(connection, seat, key)
             match method, path:
                 case 'POST', '/intake':
                     with write_transaction(connection):
@@ -51,6 +54,17 @@ class StationHandler(JsonHandler):
                     permit_id = query_identifier(query, 'permit_id')
                     outcome = OutcomeStore(connection).get(permit_id)
                     return 200, {'outcome': encode_outcome(outcome) if outcome is not None else None}
+                case 'POST', '/issuance-evidence':
+                    with write_transaction(connection):
+                        record = evidence.accept_evidence(body)
+                    return 200, record
+                case 'GET', '/issuance-evidence':
+                    wall = query_identifier(query, 'wall')
+                    return 200, {'wall': wall, 'evidence': evidence.list_wall(wall)}
+                case 'POST', '/recovery-fence':
+                    with write_transaction(connection):
+                        result = evidence.install_fence(body)
+                    return 200, result
                 case _:
                     raise ServiceError(404, 'ENDPOINT_NOT_FOUND')
 

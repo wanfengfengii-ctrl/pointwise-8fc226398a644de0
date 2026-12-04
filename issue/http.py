@@ -12,6 +12,10 @@ from close.readback import read_book
 from close.review import ClosingService
 from issue.desk import IssuingDesk
 from issue.permits import PermitStore
+from issue.recovery import IssuanceRecoveryService
+from issue.recovery_store import PENDING, RecoveryStore
+from issue.requests import IssuanceRequestStore
+from issue.station_client import StationEvidenceClient
 from proof.approvals import ProofService
 from proof.artworks import ArtworkCatalog
 from proof.revisions import RevisionStore
@@ -52,7 +56,8 @@ def initialize_desk(path):
         catalog = ArtworkCatalog(connection)
         revisions = RevisionStore(connection, catalog)
         stores = (layouts, catalog, revisions, ProofService(connection, layouts, revisions),
-                  PermitStore(connection), BookStore(connection))
+                  PermitStore(connection), BookStore(connection),
+                  IssuanceRequestStore(connection), RecoveryStore(connection))
         for store in stores:
             store.initialize()
 
@@ -69,13 +74,17 @@ class DeskHandler(JsonHandler):
         revisions = RevisionStore(connection, catalog)
         proofs = ProofService(connection, layouts, revisions)
         stations = self.server.stations
+        evidence_client = StationEvidenceClient(stations)
         desk = IssuingDesk(connection, opening, proofs, stations,
-                           partial(fetch_station_outcome, stations))
+                           partial(fetch_station_outcome, stations), evidence_client)
+        recovery_service = IssuanceRecoveryService(connection, layouts, proofs,
+                                                   desk.permits, stations, evidence_client)
         match method, path:
             case 'POST', '/open':
                 with write_transaction(connection):
                     wall = opening.open(body.get('event'), body.get('wall'), body.get('windows'),
-                                        body.get('exclusions', []))
+                                        body.get('exclusions', []),
+                                        body.get('recoverable_issuance', False))
                 return 201, wall.to_dict()
             case 'GET', '/wall':
                 return 200, layouts.get(query_identifier(query, 'wall')).to_dict()
@@ -96,9 +105,12 @@ class DeskHandler(JsonHandler):
             case 'GET', '/proof':
                 return 200, proofs.get(query_identifier(query, 'proof_id')).to_dict()
             case 'POST', '/issue':
-                permit = desk.issue(body.get('wall'), body.get('artwork'), body.get('revision'),
-                                    body.get('proof_id'), body.get('seat'), body.get('windows'))
-                return 201, permit.ticket(stations[permit.seat].key)
+                self._require_recovery_not_pending(connection, layouts, body.get('wall'))
+                permit, replayed = desk.issue(body.get('wall'), body.get('artwork'), body.get('revision'),
+                                              body.get('proof_id'), body.get('seat'), body.get('windows'),
+                                              body.get('request_id'))
+                status = 200 if replayed else 201
+                return status, permit.ticket(stations[permit.seat].key)
             case 'GET', '/lookup':
                 return 200, desk.lookup(query_identifier(query, 'permit_id')).to_dict()
             case 'POST', '/close':
@@ -108,8 +120,30 @@ class DeskHandler(JsonHandler):
                 return (202 if result['status'] == 'pending' else 200), result
             case 'GET', '/read':
                 return 200, read_book(BookStore(connection), query_identifier(query, 'book_id')).to_dict()
+            case 'POST', '/recover-issuance':
+                return recovery_service.request_recovery(body.get('wall'), body.get('recovery_id'))
+            case 'GET', '/recover-issuance':
+                _status, recovery = recovery_service.get_recovery(
+                    query_identifier(query, 'recovery_id'))
+                return 200, recovery
             case _:
                 raise ServiceError(404, 'ENDPOINT_NOT_FOUND')
+
+    @staticmethod
+    def _require_recovery_not_pending(connection, layouts, wall_value):
+        try:
+            wall = identifier(wall_value, 'wall')
+            layout = layouts.get(wall)
+        except ServiceError as error:
+            if error.status == 404:
+                raise
+            raise
+        if not layout.recoverable_issuance:
+            return
+        recovery = RecoveryStore(connection).find_for_wall(wall)
+        if recovery is not None and recovery['status'] == PENDING:
+            raise ServiceError(202, 'RECOVERY_PENDING', wall=wall,
+                               recovery_id=recovery['recovery_id'])
 
 
 def serve_desk(path, stations, port=0):

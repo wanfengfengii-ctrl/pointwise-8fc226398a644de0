@@ -4,14 +4,23 @@ from wall.layouts import LayoutStore, WallRevision
 from wall.windows import validate_windows
 
 
+def parse_recoverable(value) -> bool:
+    if value is None:
+        return False
+    if type(value) is not bool:
+        raise ServiceError(400, 'INVALID_RECOVERABLE_ISSUANCE')
+    return value
+
+
 class WallOpening:
     def __init__(self, layouts: LayoutStore):
         self.layouts = layouts
 
-    def open(self, event, wall, windows, exclusions) -> WallRevision:
+    def open(self, event, wall, windows, exclusions, recoverable_issuance=False) -> WallRevision:
         revision = WallRevision(
             identifier(wall, 'wall'), identifier(event, 'event'),
             validate_windows(windows), parse_exclusions(exclusions), True,
+            parse_recoverable(recoverable_issuance),
         )
         return self.layouts.insert(revision)
 
