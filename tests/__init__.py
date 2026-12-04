@@ -1,0 +1,1 @@
+"""Mural festival business regressions."""
